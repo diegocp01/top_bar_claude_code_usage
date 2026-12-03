@@ -139,6 +139,14 @@ To remove it:
 4. Map `five_hour` → the session window and `seven_day` → the weekly window.
    `utilization` is a 0–100 percentage; `resets_at` is an ISO-8601 timestamp.
 
+Claude Code renews the same login, and each refresh token works only once. So
+before spending a refresh token the app always looks at the keychain again and
+uses a token Claude Code already renewed, if there is one; it does this during
+a back-off too, so it recovers on the first poll after Claude Code renews. When
+its own refresh fails, the menu shows the server's reason (for example
+`invalid_grant: Refresh token not found or invalid … Waiting for Claude Code to
+renew its login`) and when it will try again.
+
 If a refresh fails after the app has already fetched usage, it keeps the
 last-good percentages but marks them stale, shows the refresh error in the menu,
 and replaces an expired reset time/countdown with `--` / `--:--`. On a cold

@@ -28,6 +28,13 @@ static NSTimeInterval const CredentialCacheSkewSeconds = 120.0;
 // Floor between keychain reads. Without it, an expired token the CLI hasn't
 // replaced yet would send us back to the keychain on every single poll.
 static NSTimeInterval const KeychainReadMinIntervalSeconds = 120.0;
+// Right before spending a refresh token we always look at the keychain again:
+// Claude Code rotates the same single-use refresh token, so a copy held from an
+// earlier read is often already spent ("Refresh token not found or invalid").
+// This floor only keeps that look from running twice within one poll.
+static NSTimeInterval const PreRefreshKeychainReadMinIntervalSeconds = 15.0;
+// How long to wait before trying our own refresh again after one fails.
+static NSTimeInterval const RefreshBackoffSeconds = 300.0;
 // Past this much staleness the cached numbers are old enough to mislead, so the
 // menu bar stops rendering them as if they were current.
 static NSTimeInterval const StaleDisplayThresholdSeconds = 600.0;
@@ -73,6 +80,8 @@ static NSString * const HTTPUserAgent = @"claude-cli/0.1.0 (external, menu-bar)"
 @property(nonatomic, strong) NSImage *claudeIcon;
 @property(nonatomic, copy) NSString *launchAtLoginError;
 @property(nonatomic, strong) NSDate *refreshBackoffUntil;
+// Why the last refresh failed, shown while we wait to try again.
+@property(nonatomic, copy) NSString *lastRefreshFailure;
 // Credentials live in memory between polls, so the keychain is read roughly once
 // per token lifetime instead of on every poll.
 @property(nonatomic, strong) NSDictionary *cachedCredentials;
@@ -1210,10 +1219,33 @@ static NSString * const HTTPUserAgent = @"claude-cli/0.1.0 (external, menu-bar)"
 }
 
 - (NSString *)refreshAccessTokenWithCredentials:(NSDictionary *)creds error:(NSString **)error {
+    // First take whatever Claude Code has stored since we last looked. If it
+    // already renewed the login, that costs nothing and spends no refresh token;
+    // and if it didn't, its stored refresh token is the only one still valid.
+    // This also runs during a back-off, so the widget recovers on the next poll
+    // after Claude Code renews, instead of sitting out the cool-down on a dead
+    // token (the 2026-11-27 to 2026-12-02 freeze).
+    // A stored token equal to the one we were handed is no news: after a 401 it
+    // is the very token the API just rejected, so it must not be returned.
+    NSString *handedAccess = [self stringFromDictionary:creds keys:@[@"accessToken"]];
+    NSDictionary *latest = [self freshestKeychainCredentials];
+    if (latest != nil) {
+        creds = latest;
+        NSString *storedAccess = [self stringFromDictionary:latest keys:@[@"accessToken"]];
+        if (storedAccess.length > 0 && ![storedAccess isEqualToString:handedAccess] &&
+            ![self credentialsAreExpired:latest]) {
+            self.refreshBackoffUntil = nil;
+            self.lastRefreshFailure = nil;
+            return storedAccess;
+        }
+    }
+
     // Back off after a recent failure (e.g. rate limiting) to avoid hammering the endpoint.
     if (self.refreshBackoffUntil != nil && [self.refreshBackoffUntil timeIntervalSinceNow] > 0) {
         if (error) {
-            *error = @"Token refresh backing off after a recent failure";
+            NSInteger minutes = (NSInteger)ceil([self.refreshBackoffUntil timeIntervalSinceNow] / 60.0);
+            *error = [NSString stringWithFormat:@"%@; retrying in %ld min",
+                      self.lastRefreshFailure ?: @"Token refresh failed", (long)MAX(minutes, 1)];
         }
         return nil;
     }
@@ -1248,9 +1280,17 @@ static NSString * const HTTPUserAgent = @"claude-cli/0.1.0 (external, menu-bar)"
 
     if (responseData == nil || status != 200) {
         // Throttle further attempts for a while on failure.
-        self.refreshBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:300.0];
+        self.refreshBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:RefreshBackoffSeconds];
+        NSString *reason = httpError.length > 0
+            ? [NSString stringWithFormat:@"Token refresh failed: %@", httpError]
+            : [NSString stringWithFormat:@"Token refresh failed: HTTP %ld%@", (long)status, [self oauthErrorSuffixFromData:responseData]];
+        if ([[self oauthErrorCodeFromData:responseData] isEqualToString:@"invalid_grant"]) {
+            // Our refresh token is spent. Only Claude Code can mint a new one; say so.
+            reason = [reason stringByAppendingString:@". Waiting for Claude Code to renew its login"];
+        }
+        self.lastRefreshFailure = reason;
         if (error) {
-            *error = httpError.length > 0 ? httpError : [NSString stringWithFormat:@"Token refresh HTTP %ld", (long)status];
+            *error = reason;
         }
         return nil;
     }
@@ -1259,14 +1299,16 @@ static NSString * const HTTPUserAgent = @"claude-cli/0.1.0 (external, menu-bar)"
     NSDictionary *root = [json isKindOfClass:[NSDictionary class]] ? json : nil;
     NSString *newAccess = [self stringFromDictionary:root keys:@[@"access_token"]];
     if (newAccess.length == 0) {
-        self.refreshBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:300.0];
+        self.refreshBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:RefreshBackoffSeconds];
+        self.lastRefreshFailure = @"Token refresh response had no access_token";
         if (error) {
-            *error = @"Token refresh response had no access_token";
+            *error = self.lastRefreshFailure;
         }
         return nil;
     }
 
     self.refreshBackoffUntil = nil;
+    self.lastRefreshFailure = nil;
 
     NSString *newRefresh = [self stringFromDictionary:root keys:@[@"refresh_token"]] ?: refreshToken;
     NSNumber *expiresIn = [self numberFromDictionary:root keys:@[@"expires_in"]];
@@ -1280,6 +1322,53 @@ static NSString * const HTTPUserAgent = @"claude-cli/0.1.0 (external, menu-bar)"
                             expiresAtMs:expiresAtMs];
 
     return newAccess;
+}
+
+// The keychain's current credentials, read now unless they were read within
+// PreRefreshKeychainReadMinIntervalSeconds. Updates the in-memory cache.
+- (NSDictionary *)freshestKeychainCredentials {
+    if (self.cachedCredentials != nil && self.lastKeychainReadAt != nil &&
+        -[self.lastKeychainReadAt timeIntervalSinceNow] < PreRefreshKeychainReadMinIntervalSeconds) {
+        return self.cachedCredentials;
+    }
+    self.lastKeychainReadAt = [NSDate date];
+    NSDictionary *creds = [self readKeychainCredentials:NULL];
+    if (creds != nil) {
+        self.cachedCredentials = creds;
+    }
+    return creds;
+}
+
+// Same rule validAccessTokenFromCredentials uses: expired a minute early.
+- (BOOL)credentialsAreExpired:(NSDictionary *)creds {
+    NSNumber *expiresAt = [self numberFromDictionary:creds keys:@[@"expiresAt"]];
+    if (expiresAt == nil) {
+        return NO;
+    }
+    return [NSDate date].timeIntervalSince1970 >= (expiresAt.doubleValue / 1000.0) - 60.0;
+}
+
+// The OAuth "error" code in a token-endpoint reply, e.g. invalid_grant.
+- (NSString *)oauthErrorCodeFromData:(NSData *)data {
+    if (data.length == 0) {
+        return nil;
+    }
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [json isKindOfClass:[NSDictionary class]] ? [self stringFromDictionary:json keys:@[@"error"]] : nil;
+}
+
+// " (invalid_grant: Refresh token not found or invalid)", or "" if the reply
+// carries no OAuth error. Never includes any token.
+- (NSString *)oauthErrorSuffixFromData:(NSData *)data {
+    NSString *code = [self oauthErrorCodeFromData:data];
+    if (code.length == 0) {
+        return @"";
+    }
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    NSString *description = [self stringFromDictionary:json keys:@[@"error_description"]];
+    return description.length > 0
+        ? [NSString stringWithFormat:@" (%@: %@)", code, description]
+        : [NSString stringWithFormat:@" (%@)", code];
 }
 
 // Persist refreshed tokens to the same keychain item so the Claude Code CLI and
