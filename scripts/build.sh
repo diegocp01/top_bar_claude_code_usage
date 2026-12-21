@@ -76,10 +76,28 @@ find "$APP_DIR" -name '.DS_Store' -delete 2>/dev/null || true
 # Sign with a real identity when one exists, else ad-hoc. Keychain access does not
 # depend on this: the app goes through /usr/bin/security, which the credentials
 # item already trusts. Prefer $CODESIGN_IDENTITY, else the first available
-# code-signing identity.
+# code-signing identity that Apple has not revoked. `find-identity -v` still lists
+# revoked certificates, and macOS blocks apps signed with one as malware.
+is_revoked() {
+  local pem result
+  pem="$(mktemp)"
+  security find-certificate -a -Z -p 2>/dev/null \
+    | awk -v want="$1" '/^SHA-1 hash:/ { hit = ($3 == want) } hit && /^-----BEGIN/ { p = 1 } p { print } /^-----END/ { p = 0 }' >"$pem"
+  result="$(security verify-cert -c "$pem" -p codeSign -R ocsp 2>&1 || true)"
+  rm -f "$pem"
+  [[ "$result" == *CERT_REVOKED* ]]
+}
 if [ -z "${CODESIGN_IDENTITY:-}" ]; then
-  CODESIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
-    | sed -n 's/^ *1) [0-9A-F]* "\(.*\)"$/\1/p' | head -1)"
+  CODESIGN_IDENTITY=""
+  while read -r hash; do
+    if is_revoked "$hash"; then
+      echo "note: skipping revoked signing certificate $hash" >&2
+    else
+      CODESIGN_IDENTITY="$hash"
+      break
+    fi
+  done < <(security find-identity -v -p codesigning 2>/dev/null \
+    | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) .*/\1/p')
 fi
 if [ -z "$CODESIGN_IDENTITY" ]; then
   echo "note: no code-signing identity found; signing ad-hoc" >&2
